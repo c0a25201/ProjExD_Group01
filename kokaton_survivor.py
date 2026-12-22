@@ -507,7 +507,7 @@ class Life:
             (
                 16 * math.sin(t / 100) ** 3 + 20,
                 -(13 * math.cos(t / 100) - 5 * math.cos(2 * t / 100)
-- 2 * math.cos(3 * t / 100) - math.cos(4 * t / 100)) + 20
+                  - 2 * math.cos(3 * t / 100) - math.cos(4 * t / 100)) + 20
             )
             for t in range(0, 628)
         ]
@@ -519,6 +519,124 @@ class Life:
             # 最右ハートの重心が (WIDTH - 50, HEIGHT - 50) になるように左へ並べて描画
             self.rect.center = (WIDTH - 50 - i * 50, HEIGHT - 50)
             screen.blit(self.image, self.rect)
+
+
+class Barrier:
+    """
+    こうかとんの周りに一定時間ごとに現れるバリアに関するクラス
+    """
+    # 強化段階: (持続フレーム, 再出現までのフレーム, 耐久, 半径)
+    # このゲームは50fpsなので，50フレーム＝1秒
+    params = {
+        1: (200, 600, 3, 60),   # 4秒出る，12秒待つ，3発防ぐ
+        2: (300, 500, 5, 60),   # 6秒出る，10秒待つ，5発防ぐ
+        3: (400, 450, 7, 60),   # 8秒出る，9秒待つ，7発防ぐ（敵も倒せる）
+        4: (500, 400, 10, 85),  # 10秒出る，8秒待つ，10発防ぐ（大きくなる）
+        5: (600, 300, 15, 85),  # 12秒出る，6秒待つ，15発防ぐ（衝撃波つき）
+    }
+    wave_radius = 200  # Lv5の衝撃波が届く半径
+
+    def __init__(self):
+        """
+        バリアの状態を初期化する
+        """
+        self.active = False  # いまバリアが出ているか
+        self.wait = 0  # 次に出るまでの残りフレーム（0なので取得後すぐ出る）
+        self.life = 0  # 消えるまでの残りフレーム
+        self.hp = 0  # あと何発防げるか
+        self.max_hp = 1  # 出現時の耐久（色を決める割合に使う．0除算を避けて1）
+        self.radius = 0  # バリアの半径
+        self.center = (0, 0)  # バリアの中心座標
+        self.wave_life = 0  # 衝撃波を表示する残りフレーム
+        self.wave_center = (0, 0)  # 衝撃波の中心座標
+
+    def is_hit(self, rect: pg.Rect, radius: int) -> bool:
+        """
+        中心self.center，半径radiusの円とrectが重なるかを返す
+        引数1 rect：判定する相手のRect
+        引数2 radius：円の半径
+        戻り値：重なっていればTrue
+        """
+        # 円の中心の座標をrectの範囲内に押し込むと，rect上で中心に一番近い点になる
+        x = min(max(self.center[0], rect.left), rect.right)  # 一番近い点の横座標
+        y = min(max(self.center[1], rect.top), rect.bottom)  # 一番近い点の縦座標
+        # その点までの距離が半径以下なら重なっている
+        return math.hypot(x-self.center[0], y-self.center[1]) <= radius
+
+    def update(self, level: int, bird: Bird, bombs: pg.sprite.Group,
+               emys: pg.sprite.Group) -> tuple[list[Bomb], list["Enemy"]]:
+        """
+        バリアの出現・消滅と，爆弾や敵機との衝突を処理する（毎フレーム呼ぶ）
+        引数1 level：バリアの強化段階（0なら何もしない）
+        引数2 bird：こうかとん
+        引数3 bombs：爆弾のGroup
+        引数4 emys：敵機のGroup
+        戻り値：（消した爆弾のリスト，倒した敵機のリスト）
+        """
+        hit_bombs, hit_emys = [], []  # このフレームで消したものを入れる
+        self.wave_life = max(0, self.wave_life-1)  # 衝撃波の表示時間を減らす（0未満にしない）
+        if level == 0:  # 未取得なら何もしない
+            return hit_bombs, hit_emys
+        self.center = bird.rect.center  # バリアはこうかとんについていく
+        if not self.active:  # バリアが出ていないとき
+            if self.wait > 0:  # 待ち時間が残っていれば減らして終わり
+                self.wait -= 1
+                return hit_bombs, hit_emys
+            # 待ち時間が終わったので出現させる（2番目の待ち時間はここでは使わないので _ ）
+            self.life, _, self.hp, self.radius = __class__.params[level]
+            self.max_hp = self.hp  # 色の計算用に最初の耐久を覚える
+            self.active = True
+
+        # 爆弾との衝突（sprites()はリストを返すので，途中でkillしても安全）
+        for bomb in bombs.sprites():
+            if self.hp > 0 and self.is_hit(bomb.rect, self.radius):  # 耐久が残っていて当たった
+                bomb.kill()  # 爆弾を消す
+                hit_bombs.append(bomb)  # 爆発と得点のために記録する
+                self.hp -= 1  # 耐久を1減らす
+        if level >= 3:  # Lv3以上は触れた敵機を倒す（耐久は減らない）
+            for emy in emys.sprites():
+                if self.is_hit(emy.rect, self.radius):
+                    emy.kill()
+                    hit_emys.append(emy)
+
+        self.life -= 1  # 残り時間を1フレーム減らす
+        if self.life <= 0 or self.hp <= 0:  # 時間切れか耐久切れで壊れる
+            self.active = False
+            self.wait = __class__.params[level][1]  # 再出現までの待ち時間をセット
+            if level == 5:  # 衝撃波で周りの爆弾と敵機を消す
+                self.wave_life = 15  # 15フレーム表示する
+                self.wave_center = self.center  # 壊れた場所を覚える
+                # 爆弾と敵機を，それぞれ対応するリストに記録しながら消す
+                for group, hit_lst in ((bombs, hit_bombs), (emys, hit_emys)):
+                    for obj in group.sprites():
+                        if self.is_hit(obj.rect, __class__.wave_radius):
+                            obj.kill()
+                            hit_lst.append(obj)
+        return hit_bombs, hit_emys
+
+    def draw(self, screen: pg.Surface):
+        """
+        バリアと衝撃波を描画する
+        引数 screen：画面Surface
+        """
+        if self.wave_life > 0:  # 衝撃波の表示中
+            rad = __class__.wave_radius * (15-self.wave_life+1) // 15  # だんだん広がる
+            pg.draw.circle(screen, (255, 255, 255), self.wave_center, rad, 5)  # 白い輪（太さ5）
+        # バリアがないときは描かない．残り1秒未満では5フレームごとに消して点滅させる
+        if not self.active or (self.life < 50 and self.life//5 % 2 == 0):
+            return
+        rate = self.hp / self.max_hp  # 残り耐久の割合
+        if rate > 0.6:
+            color = (0, 150, 255)  # 青：余裕あり
+        elif rate > 0.3:
+            color = (255, 220, 0)  # 黄：半分くらい
+        else:
+            color = (255, 50, 50)  # 赤：壊れそう
+        # 半透明を使うため，SRCALPHAを指定した別のSurfaceに円を描く
+        surf = pg.Surface((2*self.radius, 2*self.radius), pg.SRCALPHA)
+        pg.draw.circle(surf, (*color, 70), (self.radius, self.radius), self.radius)  # 薄い塗り
+        pg.draw.circle(surf, (*color, 220), (self.radius, self.radius), self.radius, 4)  # 濃い枠線
+        screen.blit(surf, surf.get_rect(center=self.center))  # こうかとんの中心に合わせて貼る
 
 
 class Upgrade:
@@ -560,7 +678,7 @@ class LevelUp:
         ("power", "ファンネル追加", "周囲を回る自動攻撃機が増える"),
         ("speed", "移動速度", "こうかとんの移動が速くなる"),
         ("life", "ライフ強化", "ライフが回復・増加する"),
-        ("guard", "防御強化", "爆弾から身を守る"),
+        ("guard", "バリア", "一定時間ごとにバリアが出る"),  # (識別名, 表示名, 説明)
     ]
     choice_keys = [pg.K_1, pg.K_2, pg.K_3]  # 選択に使うキー
 
@@ -665,6 +783,7 @@ def main():
     score = Score()
     life = Life(3)
     levelup = LevelUp()
+    barrier = Barrier()  # バリアは1つだけ作って使い回す
 
     bird = Bird(3, (WIDTH//2, HEIGHT//2))
     bombs = pg.sprite.Group()
@@ -723,7 +842,16 @@ def main():
             exps.add(Explosion(emy, 100))  # 爆発エフェクト
             score.value += 10  # 10点アップ
             bird.change_img(6, screen)  # こうかとん喜びエフェクト
-
+        
+        # バリアの処理（先に爆弾を消すため，こうかとんの衝突判定より前に行う）
+        hit_bombs, hit_emys = barrier.update(levelup.get_level("guard"), bird, bombs, emys)
+        for bomb in hit_bombs:  # バリアで消した爆弾
+            exps.add(Explosion(bomb, 50))  # 爆発エフェクト
+            score.value += 1  # 1点アップ
+        for emy in hit_emys:  # バリアや衝撃波で倒した敵機
+            exps.add(Explosion(emy, 100))
+            score.value += 10  # 10点アップ
+        
         for bomb in pg.sprite.groupcollide(bombs, beams, True, True).keys():  # ビームと衝突した爆弾リスト
             exps.add(Explosion(bomb, 50))  # 爆発エフェクト
             score.value += 1  # 1点アップ
@@ -740,6 +868,9 @@ def main():
                 return
 
         bird.update(key_lst, screen)
+        barrier.center = bird.rect.center  # 移動した後の位置に合わせて，ずれを防ぐ
+        barrier.draw(screen)  # こうかとんの上に重ねて描く
+        # ファンネル：強化段階の数だけ用意し，回転・攻撃させて描く
         funnel_level = levelup.get_level("power")
         sync_funnels(funnels, funnel_level)
         funnels.update(bird, funnel_level, tmr, funnel_level, emys, bombs, beams)
